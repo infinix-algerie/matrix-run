@@ -1,0 +1,665 @@
+Fix 3 things, using the exact code files I give you (do not rewrite them): (A) sound effects still don't
+play, only the music. (B) taking the JBL item does not switch to my Chaabi track. (C) enemies only
+shake; they must really move. Do not change the art, levels, layout, stage music, registration,
+leaderboard, API or the Google Sheet link.
+A. SOUND EFFECTS
+Step 1. Find why they are silent, and tell me
+Check these, and in your answer tell me which one was the cause:
+1. Is the sound-effect function really called when the events happen (jump, coin, stomp, enemy
+killed, item taken, hit, death)? After the last updates the calls may have been removed or the
+game events are never sent to the audio code.
+2. Is an old "sound effects off" setting saved in localStorage while its button is gone from the
+screen (so SFX stay OFF forever)?
+3. Is the SFX volume/gain at 0, or connected to the music bus that gets turned down?
+4. Is the AudioContext still "suspended" because 
+resume() is only called for the music?
+5. Is the music code (JBL crossfade, ducking, mute) changing or disconnecting the SFX?
+Step 2. Use this exact new file for ALL sound effects
+Create 
+src/audio/sfxEngine.ts with exactly this code (do not rewrite it). It has its own
+AudioContext, separate from the music, so the music code can never silence it:
+// sfxEngine.ts: standalone 8-bit sound effects. Own AudioContext, never touched by the
+music code.
+type Wave = OscillatorType;
+type Step = { f0: number; f1?: number; t: number; d: number; w?: Wave; v?: number };
+let ctx: AudioContext | null = null;
+let out: GainNode | null = null;
+let noise: AudioBuffer | null = null;
+let muted = false;
+export const sfxDebug = { state: 'none', played: 0, last: '', errors: 0 };
+function getCtx(): AudioContext | null {
+if (typeof window === 'undefined') return null;
+if (!ctx) {
+const AC = (window as any).AudioContext || (window as any).webkitAudioContext;
+if (!AC) return null;
+ctx = new AC() as AudioContext;
+out = ctx.createGain();
+out.gain.value = muted ? 0 : 0.7;
+out.connect(ctx.destination);
+const len = Math.floor(ctx.sampleRate * 0.4);
+noise = ctx.createBuffer(1, len, ctx.sampleRate);
+const d = noise.getChannelData(0);
+for (let i = 0; i < len; i++) d[i] = Math.random() * 2 - 1;
+}
+sfxDebug.state = ctx.state;
+return ctx;
+}
+// Call once at app start. Unlocks audio on the first tap / click / key, and after the tab
+comes back.
+export function initSfx(): void {
+if (typeof window === 'undefined') return;
+try { (navigator as any).audioSession && ((navigator as any).audioSession.type =
+'playback'); } catch {}
+const unlock = () => {
+const c = getCtx();
+if (!c) return;
+if (c.state !== 'running') c.resume().then(() => { sfxDebug.state = c.state;
+}).catch(() => {});
+// play one silent sample so iOS Safari really opens the audio output
+try { const s = c.createBufferSource(); s.buffer = c.createBuffer(1, 1, 22050);
+s.connect(c.destination); s.start(0); } catch {}
+};
+['pointerdown', 'touchstart', 'touchend', 'mousedown', 'keydown'].forEach(ev =>
+window.addEventListener(ev, unlock, { passive: true, capture: true }));
+document.addEventListener('visibilitychange', () => { if (!document.hidden) unlock(); });
+}
+export function setSfxMuted(m: boolean): void {
+muted = m;
+if (out && ctx) out.gain.setTargetAtTime(m ? 0 : 0.7, ctx.currentTime, 0.02);
+}
+function tone(c: AudioContext, s: Step, t0: number) {
+const o = c.createOscillator();
+const g = c.createGain();
+o.type = s.w || 'square';
+const t = t0 + s.t;
+o.frequency.setValueAtTime(s.f0, t);
+if (s.f1) o.frequency.exponentialRampToValueAtTime(Math.max(20, s.f1), t + s.d);
+const v = s.v ?? 0.25;
+g.gain.setValueAtTime(0.0001, t);
+g.gain.exponentialRampToValueAtTime(v, t + 0.005);
+g.gain.exponentialRampToValueAtTime(0.0001, t + s.d);
+o.connect(g); g.connect(out!);
+o.start(t); o.stop(t + s.d + 0.02);
+}
+function hiss(c: AudioContext, t: number, d: number, v = 0.25, hp = 800) {
+const s = c.createBufferSource(); s.buffer = noise;
+const f = c.createBiquadFilter(); f.type = 'highpass'; f.frequency.value = hp;
+const g = c.createGain();
+g.gain.setValueAtTime(v, c.currentTime + t);
+g.gain.exponentialRampToValueAtTime(0.0001, c.currentTime + t + d);
+s.connect(f); f.connect(g); g.connect(out!);
+s.start(c.currentTime + t); s.stop(c.currentTime + t + d + 0.02);
+}
+const arp = (notes: number[], gap: number, d: number, w: Wave = 'square', v = 0.22): Step[]
+=>
+notes.map((f, i) => ({ f0: f, t: i * gap, d, w, v }));
+const SOUNDS: Record<string, (c: AudioContext, n: number) => void> = {
+jump:        
+(c) => { tone(c, { f0: 260, f1: 620, t: 0, d: 0.12 }, c.currentTime); },
+land:        
+(c) => { tone(c, { f0: 140, f1: 70, t: 0, d: 0.06, w: 'triangle', v: 0.2 },
+c.currentTime); },
+coin:        
+(c) => { arp([988, 1319], 0.07, 0.12, 'square', 0.18).forEach(s => tone(c,
+s, c.currentTime)); },
+stomp:       
+(c) => { tone(c, { f0: 400, f1: 90, t: 0, d: 0.12 }, c.currentTime); hiss(c,
+0, 0.06, 0.15); },
+combo:       
+(c, n) => { const f = 500 + Math.min(n, 10) * 80; tone(c, { f0: f, f1: f *
+1.5, t: 0, d: 0.1 }, c.currentTime); },
+enemyDie:    
+(c) => { tone(c, { f0: 700, f1: 120, t: 0, d: 0.25, w: 'sawtooth', v: 0.18
+}, c.currentTime); hiss(c, 0.02, 0.2, 0.18, 1500); },
+snapdragon:  (c) => { arp([392, 494, 587, 784, 988], 0.05, 0.14).forEach(s => tone(c, s,
+c.currentTime)); },
+fastcharge:  (c) => { tone(c, { f0: 200, f1: 2000, t: 0, d: 0.3, w: 'sawtooth', v: 0.2 },
+c.currentTime); hiss(c, 0, 0.3, 0.12, 3000); },
+jbl:         
+(c) => { tone(c, { f0: 160, f1: 40, t: 0, d: 0.45, w: 'sine', v: 0.4 },
+c.currentTime); hiss(c, 0.05, 0.4, 0.15, 6000); },
+camera:      
+(c) => { hiss(c, 0, 0.04, 0.35, 2000); hiss(c, 0.08, 0.04, 0.3, 2000);
+arp([1568, 2093], 0.06, 0.15, 'triangle', 0.15).forEach(s => tone(c, { ...s, t: s.t + 0.12
+}, c.currentTime)); },
+Step 3. Connect it
+Call initSfx() once when the app starts (in main.tsx or the root component).
+In the game loop, for every game event, call playSfx(name) with these names:
+jump → jump ; landing → land ; coin → coin
+pixelCat:    (c) => { tone(c, { f0: 700, f1: 1100, t: 0, d: 0.1, w: 'triangle' },
+c.currentTime); tone(c, { f0: 1100, f1: 800, t: 0.1, d: 0.15, w: 'triangle' },
+c.currentTime); },
+powerDouble: (c) => { arp([1319, 1568, 2093, 2637], 0.04, 0.1, 'square', 0.15).forEach(s
+=> tone(c, s, c.currentTime)); },
+powerEnd:    (c) => { tone(c, { f0: 800, f1: 300, t: 0, d: 0.25, w: 'triangle' },
+c.currentTime); },
+shoot:       (c) => { tone(c, { f0: 1400, f1: 500, t: 0, d: 0.06, v: 0.12 },
+c.currentTime); },
+hurt:        (c) => { tone(c, { f0: 220, f1: 60, t: 0, d: 0.3, w: 'sawtooth', v: 0.3 },
+c.currentTime); hiss(c, 0, 0.15, 0.2, 400); },
+die:         (c) => { arp([784, 659, 523, 392, 330, 262], 0.15, 0.18, 'square',
+0.22).forEach(s => tone(c, s, c.currentTime)); },
+extraLife:   (c) => { arp([523, 659, 784, 1047, 1319], 0.07, 0.12).forEach(s => tone(c,
+s, c.currentTime)); },
+gameOver:    (c) => { arp([392, 370, 349, 330], 0.3, 0.35, 'triangle', 0.3).forEach(s =>
+tone(c, s, c.currentTime)); },
+stageClear:  (c) => { arp([523, 659, 784, 1047, 784, 1047], 0.1, 0.16).forEach(s =>
+tone(c, s, c.currentTime)); },
+timerWarning:(c) => { tone(c, { f0: 1000, t: 0, d: 0.05, v: 0.12 }, c.currentTime); },
+checkpoint:  (c) => { arp([523, 784], 0.08, 0.15).forEach(s => tone(c, s,
+c.currentTime)); },
+bossRoar:    (c) => { tone(c, { f0: 120, f1: 60, t: 0, d: 0.8, w: 'sawtooth', v: 0.35 },
+c.currentTime); hiss(c, 0, 0.8, 0.2, 300); },
+bossFireball:(c) => { hiss(c, 0, 0.35, 0.25, 500); tone(c, { f0: 300, f1: 100, t: 0, d:
+0.35, w: 'sawtooth', v: 0.15 }, c.currentTime); },
+bossHit:     (c) => { tone(c, { f0: 300, f1: 80, t: 0, d: 0.2, v: 0.3 }, c.currentTime);
+hiss(c, 0, 0.12, 0.25, 1000); },
+bossDie:     (c) => { hiss(c, 0, 1.2, 0.35, 100); tone(c, { f0: 200, f1: 30, t: 0, d:
+1.2, w: 'sawtooth', v: 0.3 }, c.currentTime); },
+};
+export const SFX_NAMES = Object.keys(SOUNDS);
+export function playSfx(name: string, n = 1): void {
+try {
+const c = getCtx();
+if (!c || !out || muted) return;
+if (c.state !== 'running') c.resume().catch(() => {});
+const fn = SOUNDS[name];
+if (!fn) { console.warn('[sfx] unknown sound', name); return; }
+fn(c, n);
+sfxDebug.played++; sfxDebug.last = name; sfxDebug.state = c.state;
+} catch (e) { sfxDebug.errors++; console.warn('[sfx]', e); }
+}
+stomping an enemy → 
+stomp (in a combo: 
+combo with the combo number as 2nd
+argument); enemy killed → 
+enemyDie
+items: Snapdragon → 
+snapdragon , 90W → 
+Pixel Cat → 
+fastcharge , JBL → 
+jbl , 50MP → 
+camera ,
+pixelCat ; same item again → also 
+powerDouble ; power ends → 
+powerEnd
+auto-shoot → 
+shoot ; cat hit → 
+hurt ; cat dies → 
+→ ga
+meOver
+stage clear → 
+die ; extra life → 
+extraLife ; game over
+stageClear ; last 10 seconds tick → 
+timerWarning ; checkpoint →
+checkpoint
+boss: appears → 
+bossRoar , fireball → 
+bossDie
+bossFireball , hit → 
+bossHit , defeated →
+Remove the old sound-effect code and any old "SFX on/off" value saved in localStorage, so
+nothing can keep them off.
+The main mute button calls 
+setSfxMuted(true/false) as well as muting the music. SFX are
+ON by default.
+Sound effects are only played for real gameplay, never during the Verify replay.
+Step 4. Prove it works
+In test mode, add a "Sound test" panel: one button per name in 
+sfxDebug live (state, played, last, errors).
+SFX_NAMES , and a line showing
+In the same panel add: a "JBL music test" button (starts my track for 5 s, then stops) and a line
+showing 
+jblDebug live (status, duration, playing, error).
+B. JBL = MY CHAABI TRACK
+My track is 
+public/assets/audio/jbl-music.mp3 (about 160 seconds long). Create
+src/audio/jblMusic.ts with exactly this code:
+// jblMusic.ts: plays YOUR Chaabi track (public/assets/audio/jbl-music.mp3) while the JBL
+power is active.
+// Uses a plain <audio> element, separate from the stage music and from the sound effects.
+const SRC = '/assets/audio/jbl-music.mp3';
+let el: HTMLAudioElement | null = null;
+let fadeTimer: number | null = null;
+let muted = false;
+let pauseStage: (() => void) | null = null;
+let resumeStage: (() => void) | null = null;
+export const jblDebug = { status: 'not loaded', duration: 0, playing: false, error: '' };
+function audio(): HTMLAudioElement {
+if (!el) {
+el = new Audio(SRC);
+el.preload = 'auto';
+el.loop = true;              // loops if the power lasts longer than the song
+el.volume = 0.9;
+el.addEventListener('loadedmetadata', () => { jblDebug.status = 'loaded';
+jblDebug.duration = Math.round(el!.duration); });
+el.addEventListener('error', () => { jblDebug.status = 'MISSING FILE'; jblDebug.error =
+SRC + ' not found'; });
+el.addEventListener('playing', () => { jblDebug.playing = true; });
+el.addEventListener('pause', () => { jblDebug.playing = false; });
+el.load();
+}
+return el;
+}
+// Call once at app start. hooks = how to pause / resume YOUR stage music (the existing
+music engine).
+export function initJblMusic(hooks: { pauseStageMusic: () => void; resumeStageMusic: () =>
+void }) {
+pauseStage = hooks.pauseStageMusic; resumeStage = hooks.resumeStageMusic;
+if (typeof window === 'undefined') return;
+const a = audio();
+// iOS/Chrome only allow play() after a tap: "prime" the element on the first tap.
+const prime = () => {
+if (jblDebug.playing) return;
+a.muted = true;
+a.play().then(() => { a.pause(); a.currentTime = 0; a.muted = false; }).catch(() => {
+a.muted = false; });
+window.removeEventListener('pointerdown', prime, true);
+window.removeEventListener('keydown', prime, true);
+};
+window.addEventListener('pointerdown', prime, true);
+window.addEventListener('keydown', prime, true);
+}
+function fadeTo(target: number, ms: number, done?: () => void) {
+const a = audio();
+if (fadeTimer !== null) { clearInterval(fadeTimer); fadeTimer = null; }
+Connect it:
+At app start call initJblMusic({ pauseStageMusic, resumeStageMusic }) , where these two
+functions fade the current stage music out / back in using the existing music engine.
+When the JBL item is taken (also when taken again): startJblMusic() . When the JBL power
+ends: stopJblMusic() .
+Remove the old JBL/Chaabi code in the music engine (the generated/synthesised Chaabi
+fallback and any playTrack('chaabi')), so only my file is used.
+The mute button also calls setJblMuted(true/false) .
+If jblDebug.status shows MISSING FILE or the duration is not about 160 s, tell me clearly: it
+means my mp3 is not in public/assets/audio/ .
+const start = a.volume, t0 = performance.now();
+fadeTimer = window.setInterval(() => {
+const k = Math.min(1, (performance.now() - t0) / ms);
+try { a.volume = Math.max(0, Math.min(1, start + (target - start) * k)); } catch {}
+if (k >= 1) { clearInterval(fadeTimer!); fadeTimer = null; done?.(); }
+}, 30);
+}
+// JBL item taken (or taken again): stage music stops, YOUR track starts from the
+beginning.
+export function startJblMusic() {
+const a = audio();
+pauseStage?.();
+if (muted) return;
+try { a.currentTime = 0; } catch {}
+a.volume = 0;
+a.play().then(() => fadeTo(0.9, 400)).catch(e => { jblDebug.error = 'play blocked: ' + e;
+});
+}
+// JBL power ended: fade out your track, stage music comes back.
+export function stopJblMusic() {
+const a = audio();
+fadeTo(0, 400, () => { a.pause(); try { a.currentTime = 0; } catch {} resumeStage?.();
+});
+if (a.paused) resumeStage?.();
+}
+export function setJblMuted(m: boolean) {
+muted = m;
+const a = audio();
+a.muted = m;
+}
+C. ENEMIES REALLY MOVE
+Create 
+src/game/enemyMotion.ts with exactly this code. It is deterministic (no Math.random), so
+the Verify replay stays exact:
+// enemyMotion.ts: real enemy movement + dance for Matrix Run.
+// Deterministic (no Math.random, fixed step), so the Verify replay stays exact.
+// Units: pixels in game space. T = tile size. Call updateEnemy once per fixed step (dt =
+1/60).
+export type EnemyType = 'blob' | 'ghost' | 'robot' | 'moth' | 'bug';
+export interface Enemy {
+type: EnemyType;
+x: number; y: number;          // top-left of the hitbox
+w: number; h: number;
+vx: number; vy: number;
+dir: 1 | -1;                   // facing / walking direction
+onGround: boolean;
+t: number;                     // own timer (s)
+phase: number;                 // small per-enemy offset so they don't move in sync
+(0..1)
+homeX: number; homeY: number;  // spawn point (patrol centre for flyers)
+mode: 'move' | 'wait' | 'aim' | 'swoop' | 'dance' | 'dying' | 'dead';
+modeT: number;                 // time in current mode (s)
+landT: number;                 // time since last landing (for squash)
+danceX?: number; danceY?: number; // dance slot target
+danceIdx?: number;             // index inside its dance group
+}
+export interface MotionWorld {
+T: number;                                  // tile size in px
+isSolid: (px: number, py: number) => boolean; // is the pixel point inside a solid tile
+catX: number; catY: number;                 // cat centre
+time: number;                               // game time (s), from the fixed-step counter
+jblActive: boolean;
+danceBpm: number;                           // beat of the JBL track
+onEnemyShoot?: (e: Enemy, dirX: number) => void; // robot fires a slow dot
+}
+const G = 900;               // gravity px/s^2 (scaled by T/8 below)
+const SPEED: Record<EnemyType, number> = { blob: 2.2, ghost: 1.6, robot: 1.4, moth: 2.4,
+bug: 3.4 }; // tiles / s
+export function createEnemy(type: EnemyType, x: number, y: number, T: number, seedIndex:
+number): Enemy {
+const size = type === 'moth' ? 1.0 : type === 'bug' ? 0.9 : 1.0;
+return {
+type, x, y, w: T * size, h: T * size, vx: 0, vy: 0, dir: seedIndex % 2 ? 1 : -1,
+onGround: false, t: 0, phase: ((seedIndex * 0.6180339) % 1), homeX: x, homeY: y,
+mode: 'move', modeT: 0, landT: 1,
+};
+}
+function setMode(e: Enemy, m: Enemy['mode']) { e.mode = m; e.modeT = 0; }
+// ---- physics helpers ----
+function groundAhead(e: Enemy, w: MotionWorld): boolean {
+const fx = e.dir > 0 ? e.x + e.w + 1 : e.x - 1;
+return w.isSolid(fx, e.y + e.h + 2);
+}
+function wallAhead(e: Enemy, w: MotionWorld): boolean {
+const fx = e.dir > 0 ? e.x + e.w + 1 : e.x - 1;
+return w.isSolid(fx, e.y + 2) || w.isSolid(fx, e.y + e.h - 2);
+}
+function applyGravity(e: Enemy, w: MotionWorld, dt: number) {
+const g = G * (w.T / 8);
+e.vy = Math.min(e.vy + g * dt, w.T * 30);
+let ny = e.y + e.vy * dt;
+const wasOnGround = e.onGround;
+e.onGround = false;
+if (e.vy >= 0 && (w.isSolid(e.x + 1, ny + e.h) || w.isSolid(e.x + e.w - 1, ny + e.h))) {
+ny = Math.floor((ny + e.h) / w.T) * w.T - e.h;
+e.vy = 0; e.onGround = true;
+if (!wasOnGround) e.landT = 0;
+} else if (e.vy < 0 && (w.isSolid(e.x + 1, ny) || w.isSolid(e.x + e.w - 1, ny))) {
+ny = Math.floor(ny / w.T + 1) * w.T; e.vy = 0;
+}
+e.y = ny;
+}
+function moveX(e: Enemy, w: MotionWorld, dt: number) {
+const nx = e.x + e.vx * dt;
+const fx = e.vx > 0 ? nx + e.w : nx;
+if (w.isSolid(fx, e.y + 2) || w.isSolid(fx, e.y + e.h - 2)) { e.dir = (e.dir * -1) as 1 |-1; e.vx = 0; return; }
+e.x = nx;
+}
+const near = (e: Enemy, w: MotionWorld, tiles: number) =>
+Math.abs(e.x + e.w / 2 - w.catX) < tiles * w.T && Math.abs(e.y + e.h / 2 - w.catY) <
+tiles * w.T;
+// ---- behaviours ----
+function walker(e: Enemy, w: MotionWorld, dt: number, speedTiles: number) {
+if (e.onGround && (wallAhead(e, w) || !groundAhead(e, w))) e.dir = (e.dir * -1) as 1 |-1; // turn at walls AND ledges
+e.vx = e.dir * speedTiles * w.T;
+moveX(e, w, dt);
+applyGravity(e, w, dt);
+}
+function updateBug(e: Enemy, w: MotionWorld, dt: number) {
+let s = SPEED.bug;
+if (near(e, w, 5) && Math.abs(e.y + e.h / 2 - w.catY) < w.T * 1.5) {      
+on same level: chase
+const want = w.catX > e.x + e.w / 2 ? 1 : -1;
+if (want !== e.dir && e.modeT > 0.4) { e.dir = want as 1 | -1; e.modeT = 0; }
+s *= 1.6;
+}
+walker(e, w, dt, s);
+// sees the cat
+}
+function updateRobot(e: Enemy, w: MotionWorld, dt: number) {
+if (e.mode === 'move') {
+walker(e, w, dt, SPEED.robot);
+if (e.modeT > 2.0 + e.phase) setMode(e, 'aim');
+} else if (e.mode === 'aim') {                 // stops, antenna flashes (draw uses
+pose.flash)
+e.vx = 0; applyGravity(e, w, dt);
+if (near(e, w, 8)) e.dir = (w.catX > e.x ? 1 : -1);
+if (e.modeT > 0.6) { w.onEnemyShoot?.(e, e.dir); setMode(e, 'wait'); }
+} else {                                       // short pause after shooting
+e.vx = 0; applyGravity(e, w, dt);
+if (e.modeT > 0.4) setMode(e, 'move');
+}
+}
+function updateBlob(e: Enemy, w: MotionWorld, dt: number) {
+if (e.mode === 'wait' || e.mode === 'move') {
+if (e.onGround) {
+e.vx = 0;
+if (e.modeT > 0.55 + e.phase * 0.3) {
+// check the landing spot: turn around if a wall or a hole is ahead
+if (wallAhead(e, w) || !w.isSolid(e.dir > 0 ? e.x + e.w + w.T * 1.2 : e.x - w.T *
+1.2, e.y + e.h + 2)) e.dir = (e.dir * -1) as 1 | -1;
+e.vy = -Math.sqrt(2 * G * (w.T / 8) * w.T * 1.6);   // hop ~1.6 tiles high
+e.vx = e.dir * SPEED.blob * w.T;
+setMode(e, 'move');
+e.onGround = false;
+}
+} else {
+e.vx = e.dir * SPEED.blob * w.T;
+}
+moveX(e, w, dt);
+const was = e.onGround;
+applyGravity(e, w, dt);
+if (!was && e.onGround) setMode(e, 'wait');
+}
+}
+function updateGhost(e: Enemy, w: MotionWorld, dt: number) {
+const T = w.T;
+if (e.mode === 'swoop') {                      // slow dive toward the cat, then back
+home
+const tx = w.catX - e.w / 2, ty = w.catY - e.h / 2;
+const k = e.modeT < 1.2 ? 1 : -1;
+const gx = k > 0 ? tx : e.homeX, gy = k > 0 ? ty : e.homeY;
+e.x += Math.sign(gx - e.x) * Math.min(Math.abs(gx - e.x), SPEED.ghost * 1.4 * T * dt);
+e.y += Math.sign(gy - e.y) * Math.min(Math.abs(gy - e.y), SPEED.ghost * 1.4 * T * dt);
+e.dir = (w.catX > e.x ? 1 : -1);
+if (e.modeT > 2.6) setMode(e, 'move');
+return;
+}
+const range = 3 * T;
+e.x += e.dir * SPEED.ghost * T * dt;
+if (e.x > e.homeX + range) e.dir = -1;
+if (e.x < e.homeX - range) e.dir = 1;
+e.y = e.homeY + Math.sin((w.time + e.phase * 6) * 2.2) * T * 0.6;
+if (near(e, w, 4) && e.modeT > 2.5) setMode(e, 'swoop');
+}
+function updateMoth(e: Enemy, w: MotionWorld, dt: number) {
+const T = w.T, range = 4 * T;
+e.x += e.dir * SPEED.moth * T * dt;
+if (e.x > e.homeX + range) e.dir = -1;
+if (e.x < e.homeX - range) e.dir = 1;
+const t = w.time + e.phase * 5;
+e.y = e.homeY + Math.sin(t * 3.2) * T * 1.0 + Math.sin(t * 1.3) * T * 0.5; // zigzag
+flight
+}
+// ---- JBL dance ----
+// Call once when JBL starts. Puts enemies into groups of 3-5 around a centre near them.
+export function startDance(enemies: Enemy[], T: number) {
+// group enemies standing on the same level (same tile row), left to right
+const alive = enemies.filter(e => e.mode !== 'dying' && e.mode !== 'dead')
+.sort((a, b) => (Math.round(a.y / T) - Math.round(b.y / T)) || (a.x - b.x));
+for (let i = 0; i < alive.length; ) {
+let size = 1;
+while (i + size < alive.length && size < 3 + (i % 3) && Math.abs(alive[i + size].y 
+alive[i].y) < T
+&& alive[i + size].x - alive[i + size - 1].x < 4 * T) size++;  // close
+neighbours only
+const group = alive.slice(i, i + size);
+const cx = group.reduce((s, e) => s + e.x, 0) / group.length;
+const cy = Math.min(...group.map(e => e.y));
+group.forEach((e, k) => {
+e.danceIdx = k;
+e.danceX = cx + (k - (group.length - 1) / 2) * T * 1.3;          // a line, 1.3 tiles
+apart
+e.danceY = cy;
+setMode(e, 'dance');
+});
+i += size;
+}
+}
+export function stopDance(enemies: Enemy[]) {
+enemies.forEach(e => { if (e.mode === 'dance') { e.homeX = e.x; e.homeY = e.y; setMode(e,
+'move'); } });
+}
+function updateDance(e: Enemy, w: MotionWorld, dt: number) {
+const T = w.T;
+// walk/fly into the dance slot first
+const dx = (e.danceX ?? e.x) - e.x;
+const flyer = e.type === 'ghost' || e.type === 'moth';
+if (Math.abs(dx) > 1) {
+e.dir = (dx > 0 ? 1 : -1);
+// walkers never step off a ledge or into a wall to reach their slot
+if (flyer || (e.onGround && !wallAhead(e, w) && groundAhead(e, w))) e.x +=
+Math.sign(dx) * Math.min(Math.abs(dx), 4 * T * dt);
+}
+if (flyer) { const dy = (e.danceY ?? e.y) - e.y; e.y += Math.sign(dy) *
+Math.min(Math.abs(dy), 4 * T * dt); }
+else applyGravity(e, w, dt);
+// move changes every 4 beats: 0 bounce, 1 side-step, 2 spin, 3 jump
+const beat = (w.time * w.danceBpm) / 60;
+const move = Math.floor(beat / 4) % 4;
+if (move === 3 && !flyer && e.onGround && (beat % 1) < 0.08) e.vy = -Math.sqrt(2 * G * (T
+/ 8) * T * 0.9);
+if (move === 2 && (beat % 1) < 0.08) e.dir = (e.dir * -1) as 1 | -1;
+}
+// ---- main entry ----
+export function updateEnemy(e: Enemy, w: MotionWorld, dt: number) {
+e.t += dt; e.modeT += dt; e.landT += dt;
+if (e.mode === 'dead') return;
+if (e.mode === 'dying') { if (e.modeT > 0.45) e.mode = 'dead'; return; }
+if (e.mode === 'dance') { updateDance(e, w, dt); return; }
+switch (e.type) {
+case 'bug': updateBug(e, w, dt); break;
+case 'robot': updateRobot(e, w, dt); break;
+case 'blob': updateBlob(e, w, dt); break;
+case 'ghost': updateGhost(e, w, dt); break;
+case 'moth': updateMoth(e, w, dt); break;
+}
+}
+export function killEnemy(e: Enemy) { setMode(e, 'dying'); e.vx = 0; e.vy = 0; }
+// ---- how to draw it (visual only, does not change the hitbox) ----
+export interface Pose { offX: number; offY: number; scaleX: number; scaleY: number; rot:
+number; flipX: boolean; alpha: number; flash: boolean; burst: number; }
+export function enemyPose(e: Enemy, w: MotionWorld): Pose {
+const t = w.time + e.phase * 3;
+const p: Pose = { offX: 0, offY: 0, scaleX: 1, scaleY: 1, rot: 0, flipX: e.dir < 0,
+alpha: 1, flash: false, burst: 0 };
+if (e.mode === 'dying') {
+const k = e.modeT / 0.45;
+if (k < 0.45) { p.scaleY = 1 - 0.7 * (k / 0.45); p.scaleX = 1 + 0.4 * (k / 0.45); }
+// flatten
+else { p.alpha = 0; p.burst = (k - 0.45) / 0.55; }                                  //
+then burst into dots (draw fx/burst + scattering dots)
+return p;
+}
+if (e.mode === 'dance') {
+const beat = (w.time * w.danceBpm) / 60, b = beat % 1, move = Math.floor(beat / 4) % 4;
+Connect it:
+Create every enemy with createEnemy(type, x, y, T, index) (T = tile size in game pixels,
+index = enemy number in the stage). Types: blob , ghost , robot , moth , bug → use the
+matching sprite.
+const bounce = Math.abs(Math.sin(Math.PI * beat));
+p.offY = -bounce * w.T * 0.25;
+p.scaleY = 1 + (b < 0.15 ? -0.2 : 0.05); p.scaleX = 2 - p.scaleY;
+if (move === 1) p.offX = Math.sin(Math.PI * beat / 2) * w.T * 0.35;
+p.rot = Math.sin(Math.PI * beat) * (move === 0 ? 0.25 : 0.12) * ((e.danceIdx ?? 0) % 2
+? -1 : 1);
+return p;
+}
+switch (e.type) {
+case 'blob':
+if (e.onGround) {                                              // squash on landing,
+wind-up before hop
+const land = Math.max(0, 1 - e.landT / 0.15);
+const wind = e.modeT > 0.4 ? Math.min(1, (e.modeT - 0.4) / 0.15) : 0;
+p.scaleY = 1 - 0.3 * land - 0.15 * wind; p.scaleX = 1 + 0.3 * land + 0.12 * wind;
+} else { p.scaleY = 1.18; p.scaleX = 0.88; }
+break;
+case 'bug':
+p.offY = -Math.abs(Math.sin(t * 22)) * w.T * 0.06;                 // fast little
+legs
+p.rot = Math.sin(t * 22) * 0.06;
+break;
+case 'robot':
+if (e.mode === 'move') { p.offY = -Math.abs(Math.sin(t * 9)) * w.T * 0.1; p.rot =
+Math.sin(t * 9) * 0.08; } // step wobble
+if (e.mode === 'aim') { p.flash = Math.floor(e.modeT * 12) % 2 === 0; p.offX =
+Math.sin(e.modeT * 60) * 0.8; } // warning shake + antenna flash
+break;
+case 'ghost':
+p.alpha = 0.6 + 0.4 * (0.5 + 0.5 * Math.sin(t * 2.5));
+p.rot = Math.sin(t * 2.2) * 0.12;
+if (e.mode === 'swoop') { p.scaleX = 1.1; p.scaleY = 0.9; }
+break;
+case 'moth':
+p.scaleX = 0.55 + 0.45 * Math.abs(Math.sin(t * 16));               // wings flap
+p.rot = Math.cos(t * 3.2) * 0.2;
+break;
+}
+return p;
+}
+// Draw: ctx.save(); translate to (x + w/2 + offX, y + h + offY) (feet), rotate(rot),
+scale(flipX ? -scaleX : scaleX, scaleY),
+// drawImage(sprite, -w/2, -h, w, h), globalAlpha = alpha; ctx.restore(). Bottom-anchored
+so squash stays on the ground.
+Every fixed game step: 
+updateEnemy(e, world, 1/60) for each enemy, with 
+world = { T,
+isSolid, catX, catY, time, jblActive, danceBpm: 110, onEnemyShoot } . 
+py) returns true if that game pixel is inside a solid tile. 
+isSolid(px,
+onEnemyShoot spawns a slow dot that
+hurts the cat (only from stage 2; in stage 1 make it do nothing).
+Remove the old enemy movement / shaking code completely. Hit detection uses 
+e.x, e.y,
+e.w, e.h and ignores enemies in mode 
+dying or 
+When an enemy is stomped or shot: 
+dead .
+killEnemy(e) (plus 
+playSfx('stomp') /
+playSfx('enemyDie') ). Remove it from the list when its mode becomes 
+dead .
+JBL: when it starts call 
+startDance(enemies, T) (after spawning the extra dancing enemies
+near the cat), when it ends 
+stopDance(enemies) . While dancing, enemies are harmless and
+touching one collects it (as in the rules).
+Drawing: use 
+enemyPose(e, world) for every enemy and draw like the comment at the end of
+the file: bottom-anchored, rotate, scale (flip when 
+flipX ), 
+alpha . When 
+flash is true draw it
+full white (robot warning). When 
+burst > 0 draw the 
+fx/burst sprite plus dots scattering
+outward and fading.
+Enemy behaviour you should see: bug runs and chases you, robot walks, stops, flashes and
+shoots, blob hops along platforms, ghost floats in waves and dives at you, moth zigzags in the
+air. Walking enemies turn around at walls and at the edge of platforms (they never fall off).
+Because enemy movement changed, set 
+levelVersion to the next number.
+When you finish, tell me
+1. Which cause of the silent sound effects you found in step 1.
+2. That every game event calls 
+playSfx .
+3. What 
+jblDebug shows (status and duration).
+4. That the old enemy shake code and old Chaabi code are removed.
+How to test (Sameh)
+1. Open the game, tap once on the screen (browsers only allow sound after a tap).
+2. Make sure the phone is not on silent and the mute button is off.
+state: running , and 
+3. Open test mode, press each button in "Sound test": you should hear every sound. The line
+should say 
+played should go up.
+4. Play: jump, take a coin, kill an enemy, take an item. You should hear each one over the music.
+5. Press "JBL music test": your Chaabi track must play. The line should say 
+loaded and about
+160 s. If it says 
+MISSING FILE or a different length, your mp3 is not in the project (tell me, I'll
+help you put it in).
+6. Take the JBL item in the game: the stage music stops, your Chaabi plays, enemies gather and
+dance. When the power ends, the stage music comes back.
+7. Watch the enemies: they should walk, hop, fly and turn around at edges, not just shake.
+8. If the buttons make sound but the game doesn't: tell AI Studio "Sound test works but gameplay
+events don't call playSfx, fix the calls". If nothing makes sound and the line says 
+send me a screenshot.
+After that, export and republish the same way. Don't change the Google Sheet link
